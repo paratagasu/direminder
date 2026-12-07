@@ -10,7 +10,7 @@ import { getMembers } from '../members.js';
 import { EPHEMERAL } from '../util.js';
 import { deleteCalendarEvent, writeParticipantsToCalendar } from '../calendar.js';
 import { getGjPoints, checkAchievements, ensureMonthlyCounter } from '../gj.js';
-import { requestMinutesTask, taskappEnabled, taskappLink, isTrackable, minutesResultLine } from '../taskapp.js';
+import { requestMinutesTask, taskappEnabled, taskappLink, isTrackable, minutesResultLine, minutesNotNeeded } from '../taskapp.js';
 
 const STATUS_SCHEDULED = 1, STATUS_ACTIVE = 2, STATUS_COMPLETED = 3, STATUS_CANCELED = 4;
 
@@ -510,7 +510,8 @@ export async function scheduleEventReminders() {
       if (!current || current.status === STATUS_CANCELED || current.status === STATUS_COMPLETED) return;
       const ch = await g.channels.fetch(ANNOUNCE_CHANNEL_ID);
       // サーバー外（場所指定）のイベントは開催を追跡できないので、議事録タスクの手動作成をお願いする
-      const minutesNote = taskappEnabled && !isTrackable(current)
+      // メモに「※議事録不要」があるイベントは、手動作成のお願いも出さない
+      const minutesNote = taskappEnabled && !isTrackable(current) && !minutesNotNeeded(current)
         ? `\n📝 このイベントはサーバー外で開催されるため、Botが開催を追跡できず **議事録作成のタスクは自動で作られません**。終わったら、${taskappLink()}で手動で作成してください`
         : '';
       await ch.send({ content: `@everyone\n🚀 **「${current.name}」が始まりました！**\n📍 会場: ${eventPlace(current)}\n🔗 イベント: <${eventUrl(current)}>${minutesNote}`, allowedMentions: { parse: ['everyone'] } });
