@@ -95,6 +95,12 @@ Koyeb はリデプロイのたびに `settings.json` が消えるため、Botの
 - メッセージやユーザーを右クリック →「アプリ」→「このメッセージにGJ」「GJを送る」（ひとこと入力つき）
 - `/goodjob-ranking`（累計／今月・受け取り／送り） `/goodjob-status` `/goodjob-history`
 
+**タスクメモ**
+- `/memo-add` やること・覚えておくことを雑に追加（`private` で自分だけ）。メッセージを右クリック →「アプリ」→「タスクメモに追加」でも追加できる
+- `/memo-list` 一覧（自分／チーム全員、完了済みも表示、チャンネルに出す）
+- `/memo-done` 完了（もう一度で未完了に戻す） `/memo-delete` 削除（書いた本人か管理者）
+- 自分のメモが10件を超えると整理を促す。完了したメモは30日で自動で消える
+
 **その他**
 - `/gif-random` `/gif-category` `/random-katakana` `/dice` `/anonymous` `/activity-save` `/activity-check` `/purge` `/version`
 - `/channel-viewers` 実行したチャンネルを閲覧できるメンバーをメンバー表の名前で一覧表示（メンションなし・複数アカウントはどれか1つで閲覧可）
