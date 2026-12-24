@@ -354,6 +354,7 @@ async function announceEventGone(e, reason) {
   delete db.data.attendance[e.id];
   delete db.data.reminderNotices[e.id];
   await db.write();
+  await updateMorningHeader();
   const ch = await client.channels.fetch(ANNOUNCE_CHANNEL_ID);
   const text = reason === 'canceled' ? `🚫 **「${tracked.name}」は中止になったぜ！**` : `🗑️ **「${tracked.name}」は削除されたぜ！**`;
   await ch.send({
@@ -395,6 +396,7 @@ async function announceEventMoved(e) {
     await db.write();
     const guild = await client.guilds.fetch(GUILD_ID);
     await deleteEventRole(guild, e.id);
+    await updateMorningHeader();
   }
   const when = formatEventTime(newTs, { withDate: !stillToday });
   const text = newTs > oldTs
@@ -440,14 +442,28 @@ export async function sendMorningSummary(withEveryone = true) {
   db.data.eventMessages = {};
   await db.write();
 
-  const mention = withEveryone ? '@everyone\n' : '';
   const allowedMentions = { parse: withEveryone ? ['everyone'] : [] };
-  if (events.length === 0) {
-    await channel.send({ content: `${mention}📭 本日のイベントはありません`, allowedMentions });
-    return;
-  }
-  await channel.send({ content: `${mention}📅 本日のイベント一覧 (${events.length}件)`, allowedMentions });
+  const header = await channel.send({ content: morningHeaderText(events.length, withEveryone), allowedMentions });
+  // 後でイベントが削除・延期・追加されたら件数を書き換えるために覚えておく
+  db.data.morningHeader = { channelId: channel.id, msgId: header.id, withEveryone };
+  await db.write();
   for (const e of events) await postAttendanceMessage(guild, channel, e);
+}
+
+function morningHeaderText(count, withEveryone) {
+  const mention = withEveryone ? '@everyone\n' : '';
+  return count > 0 ? `${mention}📅 本日のイベント一覧 (${count}件)` : `${mention}📭 本日のイベントはありません`;
+}
+
+// 朝の見出しの件数を、今ある出欠カードの数に合わせて書き換える（編集なので通知は飛ばない）
+async function updateMorningHeader() {
+  const h = db.data.morningHeader;
+  if (!h || db.data.lastMorningDate !== jstDateKey(Date.now())) return;
+  const ch = await client.channels.fetch(h.channelId).catch(() => null);
+  const msg = ch ? await ch.messages.fetch(h.msgId).catch(() => null) : null;
+  if (!msg) return;
+  const text = morningHeaderText(Object.keys(db.data.attendance ?? {}).length, h.withEveryone);
+  if (msg.content !== text) await msg.edit({ content: text, allowedMentions: { parse: [] } }).catch(() => {});
 }
 
 // 朝リマインド後に今日のイベントが作られたら、出欠メッセージを追加で出す
@@ -460,6 +476,7 @@ async function postLateEvent(event) {
   const channel = await guild.channels.fetch(ANNOUNCE_CHANNEL_ID);
   await channel.send({ content: '🆕 本日のイベントが追加されました', allowedMentions: { parse: [] } });
   await postAttendanceMessage(guild, channel, event);
+  await updateMorningHeader();
 }
 
 // ============================================================
