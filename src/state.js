@@ -6,7 +6,7 @@ import { BOT_VERSION } from './config.js';
 // エクスポート対象（配列で持つ項目は配列であることを確認してから取り込む）
 const ARRAY_KEYS  = ['reminderOffsets', 'lastReminderMsgIds', 'vcExcludeUsers', 'members'];
 const OBJECT_KEYS = ['eventMap', 'eventRoles', 'reminderMsgMap', 'activeVcSessions', 'activeEventStarts', 'pendingDeleteSessions',
-                     'saylaterJobs', 'repeatJobs', 'attendance', 'reminderNotices', 'mutedEvents', 'gjData', 'channelSnapshot'];
+                     'saylaterJobs', 'repeatJobs', 'attendance', 'reminderNotices', 'mutedEvents', 'eventMessages', 'gjData', 'channelSnapshot'];
 const STRING_KEYS = ['morningTime', 'lastMorningDate'];
 
 export function buildStateExport() {

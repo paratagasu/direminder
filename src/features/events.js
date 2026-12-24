@@ -5,7 +5,7 @@ import { client } from '../client.js';
 import { db } from '../db.js';
 import { GUILD_ID, ANNOUNCE_CHANNEL_ID } from '../config.js';
 import { registerCron, stopJob, jobMap } from '../cron.js';
-import { cronExprAt, jstParts } from '../time.js';
+import { cronExprAt, jstParts, WEEKDAYS } from '../time.js';
 import { getMembers } from '../members.js';
 import { EPHEMERAL } from '../util.js';
 import { deleteCalendarEvent, writeParticipantsToCalendar } from '../calendar.js';
@@ -309,12 +309,112 @@ export async function handleAttendanceReaction(reaction, user, add) {
   return true;
 }
 
+// ============================================================
+// 今日のイベントについて送ったメッセージの記録
+// ============================================================
+// db.data.eventMessages[eventId] = { name, startTs, msgs: [{ channelId, msgId, kind }] }
+// kind: 'card'（出欠カード）| 'notice'（リマインド・開始アナウンスなど）
+// イベントが削除・中止・延期されたら、これを見て送ったメッセージを消す
+function trackEventMessage(e, msg, kind) {
+  if (!msg?.id) return;
+  const t = db.data.eventMessages[e.id] ??= { name: e.name, startTs: e.scheduledStartTimestamp, msgs: [] };
+  t.name = e.name;
+  t.msgs.push({ channelId: msg.channelId, msgId: msg.id, kind });
+}
+
+async function deleteTrackedMessages(tracked, { keepCard = false } = {}) {
+  const kept = [];
+  for (const m of tracked.msgs) {
+    if (keepCard && m.kind === 'card') { kept.push(m); continue; }
+    const ch = await client.channels.fetch(m.channelId).catch(() => null);
+    const msg = ch ? await ch.messages.fetch(m.msgId).catch(() => null) : null;
+    await msg?.delete().catch(() => {});
+  }
+  tracked.msgs = kept;
+}
+
+function formatEventTime(ts, { withDate = true } = {}) {
+  const p = jstParts(ts);
+  const hm = `${String(p.hour).padStart(2, '0')}:${String(p.minute).padStart(2, '0')}`;
+  return withDate ? `${p.month}/${p.day}(${WEEKDAYS[p.weekday]}) ${hm}` : hm;
+}
+
+// 出席と答えていた人（メンションで知らせる）
+function attendeesOf(eventId) {
+  return [...(db.data.attendance[eventId]?.yes ?? [])];
+}
+
+// 今日リマインドしていたイベントが削除・中止された
+async function announceEventGone(e, reason) {
+  const tracked = db.data.eventMessages[e.id];
+  if (!tracked) return false; // 今日は何も送っていない（他の日のイベント・ミュート中など）
+  const attendees = attendeesOf(e.id);
+  await deleteTrackedMessages(tracked);
+  delete db.data.eventMessages[e.id];
+  delete db.data.attendance[e.id];
+  delete db.data.reminderNotices[e.id];
+  await db.write();
+  const ch = await client.channels.fetch(ANNOUNCE_CHANNEL_ID);
+  const text = reason === 'canceled' ? `🚫 **「${tracked.name}」は中止になったぜ！**` : `🗑️ **「${tracked.name}」は削除されたぜ！**`;
+  await ch.send({
+    content: `${attendees.map(id => `<@${id}>`).join(' ')}${attendees.length ? '\n' : ''}${text}`,
+    allowedMentions: { users: attendees },
+  });
+  console.log(`🗑️ 今日のイベントの${reason === 'canceled' ? '中止' : '削除'}を通知: "${tracked.name}"`);
+  return true;
+}
+
+// 今日リマインドしていたイベントの時刻が変わった
+async function announceEventMoved(e) {
+  const tracked = db.data.eventMessages[e.id];
+  if (!tracked || tracked.startTs === e.scheduledStartTimestamp) return;
+  const oldTs = tracked.startTs, newTs = e.scheduledStartTimestamp;
+  const stillToday = jstDateKey(newTs) === jstDateKey(Date.now());
+  // 開始時刻を過ぎてから次の日以降に移った＝繰り返しイベントが開始されないまま次の回に進んだ。延期ではないので知らせない
+  if (!stillToday && oldTs < Date.now() - 5 * 60 * 1000) {
+    delete db.data.eventMessages[e.id];
+    await db.write();
+    return;
+  }
+  const attendees = attendeesOf(e.id);
+  if (stillToday) {
+    // 今日のうちの時刻変更：出欠カードは残して時刻を書き換え、古い時刻のリマインドだけ消す
+    await deleteTrackedMessages(tracked, { keepCard: true });
+    tracked.startTs = newTs;
+    delete db.data.reminderNotices[e.id];
+    const att = db.data.attendance[e.id];
+    if (att) { att.info = buildInfo(e); att.eventName = e.name; }
+    await db.write();
+    await refreshAttendanceMessage(e.id);
+  } else {
+    // 別の日になった：今日の出欠カードもリマインドも消す（その日の朝に改めて出す）
+    await deleteTrackedMessages(tracked);
+    delete db.data.eventMessages[e.id];
+    delete db.data.attendance[e.id];
+    delete db.data.reminderNotices[e.id];
+    await db.write();
+    const guild = await client.guilds.fetch(GUILD_ID);
+    await deleteEventRole(guild, e.id);
+  }
+  const when = formatEventTime(newTs, { withDate: !stillToday });
+  const text = newTs > oldTs
+    ? `⏰ **「${e.name}」は${when}に延期されたぜ！**`
+    : `⏰ **「${e.name}」は${when}に前倒しになったぜ！**`;
+  const ch = await client.channels.fetch(ANNOUNCE_CHANNEL_ID);
+  await ch.send({
+    content: `${attendees.map(id => `<@${id}>`).join(' ')}${attendees.length ? '\n' : ''}${text}\n🔗 イベント: <${eventUrl(e)}>`,
+    allowedMentions: { users: attendees },
+  });
+  console.log(`⏰ 今日のイベントの時刻変更を通知: "${e.name}"（${formatEventTime(oldTs)} → ${formatEventTime(newTs)}）`);
+}
+
 async function postAttendanceMessage(guild, channel, e) {
   await getOrCreateEventRole(guild, e);
   const att = { eventName: e.name, info: buildInfo(e), yes: [], no: [], names: {}, channelId: channel.id, msgId: null };
   db.data.attendance[e.id] = att;
   const sent = await channel.send(buildAttendanceMessage(e.id, att));
   att.msgId = sent.id;
+  trackEventMessage(e, sent, 'card');
   db.data.lastReminderMsgIds.push(sent.id);
   db.data.reminderMsgMap[sent.id] = e.id;
   await db.write();
@@ -337,6 +437,7 @@ export async function sendMorningSummary(withEveryone = true) {
   db.data.lastReminderMsgIds = [];
   db.data.reminderMsgMap = {};
   db.data.lastMorningDate = jstDateKey(Date.now());
+  db.data.eventMessages = {};
   await db.write();
 
   const mention = withEveryone ? '@everyone\n' : '';
@@ -493,6 +594,7 @@ export async function scheduleEventReminders() {
           content: `${role}\n⏰ **${offset}分前リマインド** 「${current.name}」\n📍 チャンネル: ${eventPlace(current)}\n🔗 イベント:   <${eventUrl(current)}>`,
           allowedMentions: { roles: [role.id] },
         });
+        trackEventMessage(current, sent, 'notice');
         await replaceReminderNotice(e.id, sent);
       }, `${EVENT_JOB_PREFIX}${e.id}:reminder:${offset}`);
     }
@@ -514,8 +616,9 @@ export async function scheduleEventReminders() {
       const minutesNote = taskappEnabled && !isTrackable(current) && !minutesNotNeeded(current)
         ? `\n📝 このイベントはサーバー外で開催されるため、Botが開催を追跡できず **議事録作成のタスクは自動で作られません**。終わったら、${taskappLink()}で手動で作成してください`
         : '';
-      await ch.send({ content: `@everyone\n🚀 **「${current.name}」が始まりました！**\n📍 会場: ${eventPlace(current)}\n🔗 イベント: <${eventUrl(current)}>${minutesNote}`, allowedMentions: { parse: ['everyone'] } });
+      const started = await ch.send({ content: `@everyone\n🚀 **「${current.name}」が始まりました！**\n📍 会場: ${eventPlace(current)}\n🔗 イベント: <${eventUrl(current)}>${minutesNote}`, allowedMentions: { parse: ['everyone'] } });
       // 開始したら直前のリマインドは不要なので消す
+      trackEventMessage(current, started, 'notice');
       await replaceReminderNotice(e.id, null);
     }, `${EVENT_JOB_PREFIX}${e.id}:start`);
 
@@ -534,7 +637,8 @@ export async function scheduleEventReminders() {
       const vcIds     = new Set(vcCh.members?.keys() ?? []);
       const absentees = role.members.filter(m => !vcIds.has(m.id));
       if (absentees.size === 0) return;
-      await ch.send({ content: `⚠️ 以下の出席予定者が参加していません:\n${absentees.map(m => `<@${m.id}>`).join('\n')}`, allowedMentions: { users: [...absentees.keys()] } });
+      const sent = await ch.send({ content: `⚠️ 以下の出席予定者が参加していません:\n${absentees.map(m => `<@${m.id}>`).join('\n')}`, allowedMentions: { users: [...absentees.keys()] } });
+      trackEventMessage(current, sent, 'notice');
     }, `${EVENT_JOB_PREFIX}${e.id}:absence`);
 
     // 開始5分後：まだ開始していなければ通知
@@ -545,7 +649,8 @@ export async function scheduleEventReminders() {
       // 予定(SCHEDULED)のままなら未開始。開催中・完了・キャンセルなら何もしない
       if (!current || current.status !== STATUS_SCHEDULED) return;
       const ch = await g.channels.fetch(ANNOUNCE_CHANNEL_ID);
-      await ch.send({ content: `⚠️ 「${current.name}」はまだ開始されていません` });
+      const sent = await ch.send({ content: `⚠️ 「${current.name}」はまだ開始されていません` });
+      trackEventMessage(current, sent, 'notice');
     }, `${EVENT_JOB_PREFIX}${e.id}:not-started`);
   }
 
@@ -700,13 +805,20 @@ export function registerEventHandlers() {
         reportMinutesResult(minutes, gjMessage).catch(err => console.error('議事録結果の通知失敗:', err.message));
         await deleteEventRole(guild, newEvent.id);
         await closeAttendance(newEvent.id, '🏁 このイベントは終了しました', 'ended');
+        delete db.data.eventMessages[newEvent.id]; // 終わったイベントのメッセージは残す（以後の変更で消さない）
+        await db.write();
       } else if (newEvent.status === STATUS_CANCELED) {
         delete db.data.activeEventStarts[newEvent.id];
+        // 今日リマインドしていたら、送ったメッセージを消して中止を知らせる（出欠カードも消える）
+        await announceEventGone(newEvent, 'canceled');
         await deleteEventRole(guild, newEvent.id);
         await deleteCalendarEvent(newEvent.id, newEvent.name);
         delete db.data.activeVcSessions[newEvent.id];
         await db.write();
         await closeAttendance(newEvent.id, '🚫 このイベントはキャンセルされました', 'canceled');
+      } else if (newEvent.status === STATUS_SCHEDULED) {
+        // 開始前の時刻変更（延期・前倒し）
+        await announceEventMoved(newEvent);
       }
       // 時刻・名前などの変更も含め、cronを即座に更新
       await scheduleEventReminders();
@@ -725,6 +837,8 @@ export function registerEventHandlers() {
     try {
       if (event.guildId !== GUILD_ID) return;
       const guild = await client.guilds.fetch(GUILD_ID);
+      // 今日リマインドしていたら、送ったメッセージを消して削除を知らせる（出欠カードも消える）
+      await announceEventGone(event, 'deleted');
       await deleteEventRole(guild, event.id);
       await deleteCalendarEvent(event.id, event.name);
       delete db.data.activeVcSessions[event.id];
